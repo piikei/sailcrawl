@@ -8,7 +8,13 @@ from email.mime.text import MIMEText
 from email.utils import COMMASPACE, formatdate
 import json
 import argparse
+import re
 import time
+from datetime import datetime
+from urllib.parse import unquote, urljoin
+
+REQUEST_TIMEOUT = 60
+ICECHART_BASE_URL = 'https://download.dmi.dk/public/ICESERVICE/ICECHARTS/'
 
 def load_config(config_file):
     with open(config_file, 'r') as file:
@@ -67,14 +73,19 @@ urls = {
         'Timmiarmiut': 'http://ocean.dmi.dk/arctic/timmiarmiut_frame_content_short.php',
         'Umiivik': 'http://ocean.dmi.dk/arctic/umiivik_frame_content_short.php',
     },
+    # Folder names below ICECHART_BASE_URL/<year>/. The keys are the names used in the config files.
     'icecharts': {
-        'SouthEast_RIC': 'http://ocean.dmi.dk/arctic/icecharts_southeast_frame_content_short.php',
-        'NorthAndCentralEast_RIC': 'http://ocean.dmi.dk/arctic/icecharts_northcentraleast_frame_content_short.php',
-        'Greenland_WA': 'http://ocean.dmi.dk/arctic/icecharts_gl_1_frame_content_short.php',
-        'CapeFarewell_RIC': 'http://ocean.dmi.dk/arctic/icecharts_capefarewell_frame_content_short.php',
-        'SouthWest_RIC': 'http://ocean.dmi.dk/arctic/icecharts_southwest_frame_content_short.php',
-        'CentralWest_RIC': 'http://ocean.dmi.dk/arctic/icecharts_centralwest_frame_content_short.php',
-        'NorthWest_RIC': 'http://ocean.dmi.dk/arctic/icecharts_northwest_frame_content_short.php'
+        'SouthEast_RIC': ['SouthEast'],
+        'NorthAndCentralEast_RIC': ['NorthEast', 'CentralEast'],
+        'NorthEast_RIC': ['NorthEast'],
+        'CentralEast_RIC': ['CentralEast'],
+        'North_RIC': ['North'],
+        'Qaanaaq_RIC': ['Qaanaaq'],
+        'Greenland_WA': ['Greenland'],
+        'CapeFarewell_RIC': ['CapeFarewell'],
+        'SouthWest_RIC': ['SouthWest'],
+        'CentralWest_RIC': ['CentralWest'],
+        'NorthWest_RIC': ['NorthWest']
     }
 }
 
@@ -89,16 +100,17 @@ def save_known_urls(known_urls, known_urls_file):
     with open(known_urls_file, 'w') as f:
         f.write('\n'.join(known_urls))
 
-def crawl_for_newest_images(type, url):
+def crawl_for_newest_images(type, place_name, source, known_urls, icecharts_since=None):
     if type == 'sattelite_images':
-        return crawl_for_newest_sattelite_images(url)
+        return crawl_for_newest_sattelite_images(source)
     elif type == 'icecharts':
-        return crawl_for_newest_icecharts(url)
+        return crawl_for_newest_icecharts(place_name, source, known_urls, icecharts_since)
     else:
         raise ValueError('Unknown image type: ' + str(type))
 
 def crawl_for_newest_sattelite_images(url):
-    response = requests.get(url)
+    response = requests.get(url, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
     soup = BeautifulSoup(response.content, 'html.parser')
     input_elements = soup.findAll('input', type='image')
 
@@ -112,19 +124,63 @@ def crawl_for_newest_sattelite_images(url):
         })
     return images
 
-def crawl_for_newest_icecharts(url):
-    response = requests.get(url)
+def list_icecharts(folder, year):
+    """Returns all ice charts of a region folder for one year, read from the directory listing."""
+    listing_url = f'{ICECHART_BASE_URL}{year}/{folder}/'
+    response = requests.get(listing_url, timeout=REQUEST_TIMEOUT)
+    if response.status_code == 404:
+        # The folder of a new year only appears once the first chart is published
+        return []
+    response.raise_for_status()
+
     soup = BeautifulSoup(response.content, 'html.parser')
-    input_elements = soup.findAll('input', type='image')
+    charts = {}
+    for link in soup.find_all('a', href=True):
+        href = link['href']
+        if not href.lower().endswith('.pdf'):
+            continue
+        # File names are not fully consistent (Colour/Color, WA/IC, stray spaces),
+        # so only the leading timestamp is relied upon.
+        match = re.search(r'(\d{12})_', unquote(href))
+        if not match:
+            continue
+        timestamp = match.group(1)
+        url = urljoin(listing_url, href)
+        charts[url] = {
+            'url': url,
+            'timestamp': timestamp,
+            'description': 'Icechart ' + datetime.strptime(timestamp, '%Y%m%d%H%M').strftime('%Y-%m-%d %H:%M')
+        }
+    return list(charts.values())
+
+def legacy_icechart_cutoff(place_name, known_urls):
+    """Newest timestamp that was downloaded for this place from the old ocean.dmi.dk site."""
+    pattern = re.compile(r'ocean\.dmi\.dk/.*/' + re.escape(place_name) + r'/(\d{12})\.')
+    timestamps = [m.group(1) for m in (pattern.search(u) for u in known_urls) if m]
+    return max(timestamps) if timestamps else None
+
+def crawl_for_newest_icecharts(place_name, folders, known_urls, since=None):
+    current_year = datetime.now().year
+    cutoff = since or legacy_icechart_cutoff(place_name, known_urls)
 
     images = []
-    for input_element in input_elements:
-        preview_url = input_element['src']
-        main_url = 'http://ocean.dmi.dk/arctic/' + preview_url.replace('/small/', '/').replace('.small.jpg', '.pdf')
-        images.append({
-            'url': main_url,
-            'description': input_element.parent.parent.find('span').get_text()
-        })
+    for folder in folders:
+        charts = []
+        # The previous year is included so charts around the turn of the year are not missed
+        for year in (current_year - 1, current_year):
+            charts.extend(list_icecharts(folder, year))
+        charts.sort(key=lambda c: c['timestamp'])
+
+        known_timestamps = [c['timestamp'] for c in charts if c['url'] in known_urls]
+        folder_cutoff = max(known_timestamps + ([cutoff] if cutoff else []), default=None)
+        if folder_cutoff:
+            charts = [c for c in charts if c['timestamp'] > folder_cutoff]
+        else:
+            # Nothing known yet for this folder: start with the newest chart instead of the whole archive
+            charts = charts[-1:]
+        images.extend(charts)
+
+    images.sort(key=lambda c: c['timestamp'])
     return images
 
 def identify_new_images(images, known_urls):
@@ -152,12 +208,13 @@ def notify_recipients(recipients, new_images, place_name, smtp_config):
 def download_images(images):
     for image in images:
         filename = image_filename(image)
-        response = requests.get(image['url'])
+        response = requests.get(image['url'], timeout=REQUEST_TIMEOUT)
+        response.raise_for_status()
         with open(filename, "wb") as f:
             f.write(response.content)
 
 def image_filename(image):
-    return "images/" + image['url'].rsplit('/', 1)[1]
+    return "images/" + unquote(image['url'].rsplit('/', 1)[1]).strip()
 
 def send_mail(send_to, subject, text, files, smtp_config):
     msg = MIMEMultipart()
@@ -198,10 +255,15 @@ def main():
                 continue
 
             print(f'** Crawling {image_type} of {place_name} **')
-            images = crawl_for_newest_images(image_type, place_url)
-            new_images = identify_new_images(images, known_urls)
-            print(f'** Identified {len(new_images)} new images **')
-            download_images(new_images)
+            try:
+                images = crawl_for_newest_images(image_type, place_name, place_url, known_urls, config.get('icecharts_since'))
+                new_images = identify_new_images(images, known_urls)
+                print(f'** Identified {len(new_images)} new images **')
+                download_images(new_images)
+            except requests.exceptions.RequestException as e:
+                # One unreachable source must not abort the other places; retried on the next run
+                print(f'** Crawling {image_type} of {place_name} failed: {e} **')
+                continue
             
             if config['upload_to_nextcloud']:
                 for image in new_images:
